@@ -240,7 +240,8 @@ class MeloModel(private val app: Application) : AndroidViewModel(app) {
     fun savedDial(name: String) = pinnedStore.savedDial(name)
     fun saveDial(name: String, key: String, items: List<Music>) = pinnedStore.saveDial(name, key, items)
     fun movePin(from: Int, to: Int) = pinnedStore.move(from, to)
-    val ui by lazy { PlayerViewModel(this, viewModelScope) }
+    private val uiHolder = lazy { PlayerViewModel(this, viewModelScope) }
+    val ui by uiHolder
     val localLibrary = LocalLibrary(app)
     private val mutableLocalTracks = MutableStateFlow<List<Music>>(emptyList())
     val localTracks = mutableLocalTracks.asStateFlow()
@@ -2821,6 +2822,7 @@ class MeloModel(private val app: Application) : AndroidViewModel(app) {
         `in`.melo.playback.AutoBridge.shuffle = null
         `in`.melo.playback.AutoBridge.startRadio = null
         spotifyPlaylists.close()
+        if (uiHolder.isInitialized()) ui.cast.release()
         player.close()
     }
     /** [service] names where a plain network failure happened, so a YouTube Music page never blames Spotify. */

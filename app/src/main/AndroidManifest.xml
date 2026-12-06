@@ -91,6 +91,10 @@
                 <data android:mimeType="text/plain" />
             </intent-filter>
         </activity>
+        <!-- The Cast notification's target: brings Melo's task forward instead of recreating it. -->
+        <activity android:name=".playback.CastNotificationTrampoline" android:exported="false"
+            android:taskAffinity="" android:excludeFromRecents="true" android:noHistory="true"
+            android:theme="@android:style/Theme.NoDisplay" />
         <!-- One launcher entry per app icon; Settings › Appearance enables exactly one. -->
         <activity-alias android:name=".LauncherMint" android:targetActivity=".MainActivity"
             android:enabled="true" android:exported="true"

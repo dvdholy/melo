@@ -207,7 +207,31 @@ class CastController(
      */
     private val sent = mutableListOf<String>()
 
-    init { ensureCastContext() }
+    /**
+     * Raised when this controller picks up a session that was already running (Melo's screen was
+     * recreated): the receiver's track is kept until the phone's queue, restored a moment later,
+     * holds it.
+     */
+    private var adopting = false
+
+    init {
+        // A cast session outlives Melo's screen; a new one picks it up where it is.
+        ensureCastContext()?.sessionManager?.currentCastSession?.takeIf { it.isConnected }?.let(::begin)
+    }
+
+    /** Lets go of the session without ending it, for a controller about to be replaced. */
+    fun release() {
+        follow?.cancel(); follow = null
+        session?.remoteMediaClient?.run {
+            removeProgressListener(progress)
+            unregisterCallback(mediaCallback)
+        }
+        castContext?.sessionManager?.removeSessionManagerListener(sessions, CastSession::class.java)
+        runCatching { router.removeCallback(routerCallback) }
+        generation++
+        server?.close(); server = null
+        session = null
+    }
 
     private fun begin(castSession: CastSession) {
         if (session === castSession && mutableRemoteActive.value) return
@@ -225,13 +249,21 @@ class CastController(
         mutableRemoteActive.value = true
         val state = model.player.state.value
         model.player.pause()
-        // A session resumed on a receiver already playing one of the queue's tracks picks it up where
-        // it is; it is loaded again, since the addresses this phone served before are gone.
-        val playingThere = remoteMediaId()?.let { id -> state.queue.firstOrNull { it.id == id } }
-        if (playingThere != null) {
-            load(playingThere, remote.approximateStreamPosition)
-        } else {
-            state.track?.let { load(it, state.positionMs.toLong()) }
+        // A receiver already playing one of Melo's tracks is picked up where it is; the track is loaded
+        // again, since the addresses an earlier server gave it are gone. The phone's queue may not be
+        // restored yet: then the receiver's track is kept until it is (see onLocal).
+        val playingId = remoteMediaId()
+        val playingThere = playingId?.let { id -> state.queue.firstOrNull { it.id == id } }
+        when {
+            playingThere != null -> {
+                state.queue.indexOf(playingThere).takeIf { it >= 0 }?.let(model.player::moveTo)
+                load(playingThere, remote.approximateStreamPosition)
+            }
+            playingId != null && remote.mediaStatus?.playerState != MediaStatus.PLAYER_STATE_IDLE -> {
+                targetId = playingId
+                adopting = true
+            }
+            else -> state.track?.let { load(it, state.positionMs.toLong()) }
         }
         follow?.cancel()
         follow = scope.launch { model.player.state.collect { onLocal(it) } }
@@ -250,6 +282,7 @@ class CastController(
         generation++
         loading = false
         targetId = null
+        adopting = false
         sent.clear()
         if (mutableRemoteActive.value) {
             mutableRemoteActive.value = false
@@ -270,6 +303,20 @@ class CastController(
         // Whatever the phone was asked to play goes to the receiver; the phone stays quiet.
         val started = state.playing
         if (started) model.player.pause()
+        if (adopting) {
+            val index = state.queue.indexOfFirst { it.id == targetId }
+            when {
+                index >= 0 -> {
+                    adopting = false
+                    model.player.moveTo(index)
+                    load(state.queue[index], client?.approximateStreamPosition ?: 0L)
+                }
+                // Something else was asked for on the phone: that wins.
+                started -> adopting = false
+                else -> return
+            }
+            if (!adopting && index >= 0) return
+        }
         val track = state.track ?: return
         when {
             track.id != targetId -> load(track, 0L)

@@ -59,7 +59,7 @@ class CastOptionsProvider : OptionsProvider {
                 ),
                 intArrayOf(0, 1, 2),
             )
-            .setTargetActivityClassName("in.melo.MainActivity")
+            .setTargetActivityClassName(CastNotificationTrampoline::class.java.name)
             .build()
         return CastMediaOptions.Builder()
             .setNotificationOptions(notification)
