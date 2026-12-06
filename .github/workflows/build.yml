@@ -2,7 +2,7 @@ name: Build
 
 on:
   push:
-    branches: [main]
+    branches: [main, cast-streaming]
     paths-ignore: ["docs/**", "protocol/**", "**.md"]
   pull_request:
     paths-ignore: ["docs/**", "protocol/**", "**.md"]
