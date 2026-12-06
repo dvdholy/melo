@@ -21,6 +21,9 @@ import com.google.android.gms.cast.CastMediaControlIntent
 import com.google.android.gms.cast.framework.CastOptions
 import com.google.android.gms.cast.framework.OptionsProvider
 import com.google.android.gms.cast.framework.SessionProvider
+import com.google.android.gms.cast.framework.media.CastMediaOptions
+import com.google.android.gms.cast.framework.media.MediaIntentReceiver
+import com.google.android.gms.cast.framework.media.NotificationOptions
 import java.io.BufferedInputStream
 import java.io.IOException
 import java.io.OutputStream
@@ -36,7 +39,34 @@ class CastOptionsProvider : OptionsProvider {
     override fun getCastOptions(context: Context): CastOptions = CastOptions.Builder()
         .setReceiverApplicationId(CastMediaControlIntent.DEFAULT_MEDIA_RECEIVER_APPLICATION_ID)
         .setStopReceiverApplicationWhenEndingSession(true)
+        .setCastMediaOptions(mediaOptions())
         .build()
+
+    /**
+     * The framework's media notification while casting. Its foreground service keeps Melo running
+     * with the app closed: the phone still has to queue the next tracks and, for YouTube Music,
+     * serve their audio, which a frozen background process cannot do. It also gives the system's
+     * media controls (lock screen, status bar) the receiver's track.
+     */
+    private fun mediaOptions(): CastMediaOptions {
+        val notification = NotificationOptions.Builder()
+            .setActions(
+                listOf(
+                    MediaIntentReceiver.ACTION_SKIP_PREV,
+                    MediaIntentReceiver.ACTION_TOGGLE_PLAYBACK,
+                    MediaIntentReceiver.ACTION_SKIP_NEXT,
+                    MediaIntentReceiver.ACTION_STOP_CASTING,
+                ),
+                intArrayOf(0, 1, 2),
+            )
+            .setTargetActivityClassName("in.melo.MainActivity")
+            .build()
+        return CastMediaOptions.Builder()
+            .setNotificationOptions(notification)
+            .setMediaSessionEnabled(true)
+            .build()
+    }
+
     override fun getAdditionalSessionProviders(context: Context): List<SessionProvider>? = null
 }
 

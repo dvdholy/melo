@@ -201,6 +201,11 @@ class CastController(
     private var toppingUp = false
     /** Tracks whose add-on copy the receiver could not play: they are sent from YouTube Music instead. */
     private val youTubeOnly = HashSet<String>()
+    /**
+     * The receiver's queue as this phone built it, in order. Kept here because the queue items in
+     * the receiver's status are not always filled in, which left nothing queued after the first track.
+     */
+    private val sent = mutableListOf<String>()
 
     init { ensureCastContext() }
 
@@ -245,6 +250,7 @@ class CastController(
         generation++
         loading = false
         targetId = null
+        sent.clear()
         if (mutableRemoteActive.value) {
             mutableRemoteActive.value = false
             mutableRemote.value = null
@@ -287,6 +293,8 @@ class CastController(
                 toast(context.getString(R.string.cast_track_failed))
                 return@launch
             }
+            sent.clear()
+            sent.add(track.id)
             remote.queueLoad(arrayOf(item), 0, MediaStatus.REPEAT_MODE_REPEAT_OFF, positionMs, null)
                 .setResultCallback { if (asked == generation) topUp() }
         }
@@ -294,28 +302,38 @@ class CastController(
 
     /** Keeps [AHEAD] tracks queued after the receiver's current one, read from the phone's queue. */
     private fun topUp() {
-        if (loading || toppingUp) return
+        if (loading || toppingUp || sent.isEmpty()) return
         val remote = client ?: return
-        val status = remote.mediaStatus ?: return
-        val items = status.queueItems
-        val current = items.indexOfFirst { it.itemId == status.currentItemId }
-        if (current < 0) return
-        val missing = AHEAD - (items.size - 1 - current)
+        val playing = remoteMediaId() ?: targetId ?: return
+        val at = sent.indexOf(playing)
+        if (at < 0) return
+        val missing = AHEAD - (sent.size - 1 - at)
         if (missing <= 0) return
-        val queue = model.player.state.value.queue
-        val lastId = items.lastOrNull()?.mediaId() ?: return
-        val from = queue.indexOfFirst { it.id == lastId }
-        if (from < 0) return
-        val next = queue.drop(from + 1).take(missing)
+        val next = tracksAfter(sent.last(), missing)
         if (next.isEmpty()) return
         val asked = generation
         toppingUp = true
         scope.launch {
-            val built = next.mapNotNull { queueItem(it, autoplay = true) }
+            val built = next.mapNotNull { track -> queueItem(track, autoplay = true)?.let { track.id to it } }
             toppingUp = false
             if (asked != generation || built.isEmpty() || client !== remote) return@launch
-            remote.queueInsertItems(built.toTypedArray(), MediaQueueItem.INVALID_ITEM_ID, null)
+            sent.addAll(built.map { it.first })
+            remote.queueInsertItems(built.map { it.second }.toTypedArray(), MediaQueueItem.INVALID_ITEM_ID, null)
+                .setResultCallback { result ->
+                    if (!result.status.isSuccess && asked == generation) {
+                        Log.w(TAG, "receiver refused queued tracks: ${result.status}")
+                        sent.removeAll(built.map { it.first }.toSet())
+                    }
+                }
         }
+    }
+
+    /** Up to [count] tracks of the phone's queue after [id], skipping any already sent. */
+    private fun tracksAfter(id: String, count: Int): List<Music> {
+        val queue = model.player.state.value.queue
+        val from = queue.indexOfFirst { it.id == id }
+        if (from < 0) return emptyList()
+        return queue.drop(from + 1).filter { it.id !in sent }.take(count)
     }
 
     private fun onStatus() {
@@ -330,6 +348,19 @@ class CastController(
             if (track != null && youTubeOnly.add(track.id)) {
                 Log.w(TAG, "receiver could not play ${track.id}; sending YouTube Music's copy")
                 load(track, 0L)
+            }
+            return
+        }
+        // The receiver ran out of queued tracks (one could not be prepared in time): carry on from the phone's queue.
+        if (status.playerState == MediaStatus.PLAYER_STATE_IDLE && status.idleReason == MediaStatus.IDLE_REASON_FINISHED) {
+            if (loading) return
+            val finished = playingId ?: targetId ?: return
+            if (sent.lastOrNull() == finished) {
+                tracksAfter(finished, 1).firstOrNull()?.let { next ->
+                    val index = model.player.state.value.queue.indexOfFirst { it.id == next.id }
+                    load(next, 0L)
+                    if (index >= 0) model.player.moveTo(index)
+                }
             }
             return
         }
