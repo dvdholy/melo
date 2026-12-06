@@ -38,9 +38,7 @@ import `in`.melo.data.addons.AddonResolver
 import `in`.melo.data.addons.AddonStream
 import `in`.melo.data.addons.AddonUris
 import `in`.melo.data.addons.StreamTransport
-import `in`.melo.playback.AddonPlayback
 import `in`.melo.playback.LocalCastServer
-import `in`.melo.playback.LosslessUpgrade
 import `in`.melo.playback.Playback
 import `in`.melo.playback.YouTubeUris
 import `in`.melo.playback.addonTargetOf
@@ -298,14 +296,14 @@ class CastController private constructor(
         when {
             playingThere != null -> {
                 state.queue.indexOf(playingThere).takeIf { it >= 0 }?.let(model.player::moveTo)
-                load(playingThere, remote.approximateStreamPosition)
+                load(playingThere, START_MS)
             }
             playingId != null && remote.mediaStatus?.playerState != MediaStatus.PLAYER_STATE_IDLE -> {
                 targetId = playingId
                 adopting = true
                 reloadOnAdopt = true
             }
-            else -> state.track?.let { load(it, state.positionMs.toLong()) }
+            else -> state.track?.let { load(it, START_MS) }
         }
         follow?.cancel()
         follow = scope.launch { model.player.state.collect { onLocal(it) } }
@@ -355,7 +353,7 @@ class CastController private constructor(
                     adopting = false
                     lastQueue = state.queue
                     model.player.moveTo(index)
-                    if (reloadOnAdopt) load(state.queue[index], client?.approximateStreamPosition ?: 0L) else topUp()
+                    if (reloadOnAdopt) load(state.queue[index], START_MS) else topUp()
                     reloadOnAdopt = false
                     return
                 }
@@ -440,8 +438,7 @@ class CastController private constructor(
         val remote = client ?: return
         val status = remote.mediaStatus ?: return
         val playingId = remoteMediaId()
-        val line = "state=${status.playerState} idle=${status.idleReason} item=$playingId target=$targetId sent=$sent " +
-            "seekable=${status.isMediaCommandSupported(MediaStatus.COMMAND_SEEK)}"
+        val line = "state=${status.playerState} idle=${status.idleReason} item=$playingId target=$targetId sent=$sent"
         if (line != lastLogged) {
             lastLogged = line
             Log.i(TAG, "$line at ${remote.approximateStreamPosition}ms of ${remote.streamDuration}ms")
@@ -452,7 +449,7 @@ class CastController private constructor(
             val track = known[failed] ?: phoneQueue().firstOrNull { it.id == failed }
             if (track != null && youTubeOnly.add(track.id)) {
                 // It failed as it started: retry where it was asked to start, not from the top.
-                val at = if (track.id == targetId) loadPositionMs else 0L
+                val at = START_MS
                 Log.w(TAG, "receiver could not play ${track.id}; sending YouTube Music's copy at ${at}ms")
                 load(track, at)
             }
@@ -514,24 +511,17 @@ class CastController private constructor(
         val item = playableItem(context, track)
         val uri = item.localConfiguration?.uri ?: return null
         AddonUris.parse(uri)?.let { (addonId, trackId) ->
-            return AddonResolver.streamRow(addonId, trackId)?.stream?.let { direct(files, it) }
+            return AddonResolver.streamRow(addonId, trackId)?.stream?.let(::direct)
                 ?.also { Log.i(TAG, "${track.id}: add-on row $addonId (${it.second})") }
         }
         if (YouTubeUris.isYouTube(uri)) {
-            if (track.id !in youTubeOnly) {
-                // The add-on copy the phone's player already found: no second lookup, which an add-on
-                // may rate-limit or, with its host unreachable, wait out for nothing.
-                (LosslessUpgrade.streamFor(item.mediaId) ?: AddonPlayback.served[item.mediaId])
-                    ?.let { found -> direct(files, found.stream)?.also { Log.i(TAG, "${track.id}: ${found.addonName} as the phone found it (${it.second})") } }
-                    ?.let { return it }
-            }
             if (track.id !in youTubeOnly && NetworkMonitor.online.value && AddonResolver.directStreamActive()) {
-                withTimeoutOrNull(ADDON_BUDGET_MS) { AddonResolver.directStream(item.mediaId, addonTargetOf(item), lossyFallback = true) }
-                    ?.let { found -> direct(files, found.stream)?.also { Log.i(TAG, "${track.id}: ${found.addonName} ${found.format.summary} (${it.second})") } }
+                AddonResolver.directStream(item.mediaId, addonTargetOf(item), lossyFallback = true)
+                    ?.let { found -> direct(found.stream)?.also { Log.i(TAG, "${track.id}: ${found.addonName} ${found.format.summary} (${it.second})") } }
                     ?.let { return it }
             }
             // YouTube Music's copy is read by the phone, which knows how to ask the CDN for it.
-            return files.publishYouTube(uri, item.localConfiguration?.customCacheKey)
+            return files.publishYouTube(YouTubeUris.withCeiling(uri, null), null)
                 .also { Log.i(TAG, "${track.id}: YouTube Music via the phone (${it.second})") }
         }
         // A podcast episode or an audiobook chapter: a plain address the receiver can open.
@@ -539,12 +529,12 @@ class CastController private constructor(
     }
 
     /** An add-on's answer, handed to the receiver as is. */
-    private fun direct(files: LocalCastServer, stream: AddonStream): Pair<String, String>? {
+    private fun direct(stream: AddonStream): Pair<String, String>? {
         if (stream.url.isBlank()) return null
         val type = when (stream.transport) {
             StreamTransport.Dash -> "application/dash+xml"
             StreamTransport.Hls -> "application/x-mpegurl"
-            StreamTransport.File -> return files.publishRemote(stream.url, fileType(stream)) to fileType(stream)
+            StreamTransport.File -> fileType(stream)
         }
         return stream.url to type
     }
@@ -608,8 +598,12 @@ class CastController private constructor(
 
         private const val TAG = "MeloCast"
         private const val KEY_MEDIA_ID = "meloMediaId"
-        /** Past this an add-on lookup gives way to YouTube Music, so a host that cannot be reached costs little. */
-        private const val ADDON_BUDGET_MS = 8_000L
+        /**
+         * Where a track handed to the receiver starts. Asking it to start mid-way made the Nest Mini
+         * fail the YouTube Music stream, or play it from the top while reporting the asked second
+         * (the bar and lyrics then ran ahead of the sound): a cast track starts from its beginning.
+         */
+        private const val START_MS = 0L
         /** Tracks the receiver keeps queued after the one it plays. */
         private const val AHEAD = 2
         /** Past this, an add-on is treated as not holding the track, as on the phone. */
