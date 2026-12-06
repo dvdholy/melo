@@ -81,6 +81,7 @@ internal class LocalCastServer(context: Context, private val allowedPeer: InetAd
     private sealed interface Entry {
         data class File(val uri: Uri) : Entry
         data class YouTube(val uri: Uri, val cacheKey: String?) : Entry
+        data class Remote(val url: String, val type: String) : Entry
     }
 
     /** What a YouTube entry turned out to be the first time it was opened. */
@@ -121,6 +122,17 @@ internal class LocalCastServer(context: Context, private val allowedPeer: InetAd
         return address(token) to info.type
     }
 
+    /**
+     * An add-on's file, relayed through the phone. The receiver seeks a stream (and starts one mid-way)
+     * with byte ranges; an add-on host that ignores them made it play from the start while reporting
+     * the asked position. Relayed, every range is answered properly, from the host's ranges or by
+     * skipping to the asked byte.
+     */
+    fun publishRemote(url: String, type: String): String {
+        keepAwake()
+        return add(Entry.Remote(url, type))
+    }
+
     private fun add(entry: Entry): String = token().also { files[it] = entry }.let(::address)
     private fun token(): String = ByteArray(16).also(random::nextBytes).joinToString("") { "%02x".format(it) }
     private fun address(token: String) = "http://${bindAddress.hostAddress}:${server.localPort}/$token"
@@ -148,6 +160,7 @@ internal class LocalCastServer(context: Context, private val allowedPeer: InetAd
         when (entry) {
             is Entry.File -> serveFile(output, entry.uri, rangeStart, head = request.first() == "HEAD")
             is Entry.YouTube -> serveYouTube(output, token, entry, rangeStart, head = request.first() == "HEAD")
+            is Entry.Remote -> serveRemote(output, entry, rangeStart, head = request.first() == "HEAD")
         }
     }
 
@@ -175,17 +188,19 @@ internal class LocalCastServer(context: Context, private val allowedPeer: InetAd
         val info = infos[token] ?: runCatching { probe(entry) }.getOrNull()?.also { infos[token] = it }
         if (info == null) { respond(output, "502 Bad Gateway", "Content-Length: 0\r\n"); return }
         if (info.length > 0 && rangeStart >= info.length) { respond(output, "416 Range Not Satisfiable", "Content-Length: 0\r\n"); return }
-        if (head) { respond(output, status(rangeStart), headers(info.type, info.length, rangeStart)); return }
+        // A length the CDN did not state leaves nothing to answer a range with: the whole file, from its start.
+        val start = if (info.length > 0) rangeStart else 0L
+        if (head) { respond(output, status(start), headers(info.type, info.length, start)); return }
         val source = youtube.createDataSource()
         try {
-            source.open(spec(entry, rangeStart))
+            source.open(spec(entry, start))
         } catch (e: IOException) {
             runCatching { source.close() }
             respond(output, "502 Bad Gateway", "Content-Length: 0\r\n")
             return
         }
         try {
-            respond(output, status(rangeStart), headers(info.type, info.length, rangeStart))
+            respond(output, status(start), headers(info.type, info.length, start))
             val buffer = ByteArray(64 * 1024)
             while (true) {
                 val read = source.read(buffer, 0, buffer.size)
@@ -197,6 +212,48 @@ internal class LocalCastServer(context: Context, private val allowedPeer: InetAd
             // The receiver seeked or left.
         } finally {
             runCatching { source.close() }
+        }
+    }
+
+    private fun serveRemote(output: OutputStream, entry: Entry.Remote, rangeStart: Long, head: Boolean) {
+        val request = okhttp3.Request.Builder().url(entry.url)
+            .apply { if (rangeStart > 0) header("Range", "bytes=$rangeStart-") }
+            .build()
+        val response = try {
+            `in`.melo.data.addons.AddonClient.client.newCall(request).execute()
+        } catch (e: IOException) {
+            respond(output, "502 Bad Gateway", "Content-Length: 0\r\n")
+            return
+        }
+        response.use {
+            val body = response.body
+            if (!response.isSuccessful || body == null) { respond(output, "502 Bad Gateway", "Content-Length: 0\r\n"); return }
+            val bodyLength = body.contentLength()
+            // The whole file's length: from the host's Content-Range when it answered the range, else the body.
+            val total = if (response.code == 206) {
+                response.header("Content-Range")?.substringAfter('/')?.trim()?.toLongOrNull() ?: -1L
+            } else bodyLength
+            val skip = if (response.code == 206) 0L else rangeStart
+            // A host that ignored the range, with no length to answer one with: the whole file.
+            val start = if (total > 0) rangeStart else 0L
+            if (total > 0 && start >= total) { respond(output, "416 Range Not Satisfiable", "Content-Length: 0\r\n"); return }
+            respond(output, status(start), headers(entry.type, total, start))
+            if (head) return
+            try {
+                body.byteStream().use { stream ->
+                    if (skip > 0 && start > 0) {
+                        var skipped = 0L
+                        while (skipped < skip) {
+                            val step = stream.skip(skip - skipped)
+                            if (step <= 0) return
+                            skipped += step
+                        }
+                    }
+                    stream.copyTo(output, 64 * 1024)
+                }
+            } catch (_: IOException) {
+                // The receiver seeked or left.
+            }
         }
     }
 

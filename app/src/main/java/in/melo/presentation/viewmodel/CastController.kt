@@ -438,7 +438,8 @@ class CastController private constructor(
         val remote = client ?: return
         val status = remote.mediaStatus ?: return
         val playingId = remoteMediaId()
-        val line = "state=${status.playerState} idle=${status.idleReason} item=$playingId target=$targetId sent=$sent"
+        val line = "state=${status.playerState} idle=${status.idleReason} item=$playingId target=$targetId sent=$sent " +
+            "seekable=${status.isMediaCommandSupported(MediaStatus.COMMAND_SEEK)}"
         if (line != lastLogged) {
             lastLogged = line
             Log.i(TAG, "$line at ${remote.approximateStreamPosition}ms of ${remote.streamDuration}ms")
@@ -511,13 +512,13 @@ class CastController private constructor(
         val item = playableItem(context, track)
         val uri = item.localConfiguration?.uri ?: return null
         AddonUris.parse(uri)?.let { (addonId, trackId) ->
-            return AddonResolver.streamRow(addonId, trackId)?.stream?.let(::direct)
+            return AddonResolver.streamRow(addonId, trackId)?.stream?.let { direct(files, it) }
                 ?.also { Log.i(TAG, "${track.id}: add-on row $addonId (${it.second})") }
         }
         if (YouTubeUris.isYouTube(uri)) {
             if (track.id !in youTubeOnly && NetworkMonitor.online.value && AddonResolver.directStreamActive()) {
                 AddonResolver.directStream(item.mediaId, addonTargetOf(item), lossyFallback = true)
-                    ?.let { found -> direct(found.stream)?.also { Log.i(TAG, "${track.id}: ${found.addonName} ${found.format.summary} (${it.second})") } }
+                    ?.let { found -> direct(files, found.stream)?.also { Log.i(TAG, "${track.id}: ${found.addonName} ${found.format.summary} (${it.second})") } }
                     ?.let { return it }
             }
             // YouTube Music's copy is read by the phone, which knows how to ask the CDN for it.
@@ -529,12 +530,12 @@ class CastController private constructor(
     }
 
     /** An add-on's answer, handed to the receiver as is. */
-    private fun direct(stream: AddonStream): Pair<String, String>? {
+    private fun direct(files: LocalCastServer, stream: AddonStream): Pair<String, String>? {
         if (stream.url.isBlank()) return null
         val type = when (stream.transport) {
             StreamTransport.Dash -> "application/dash+xml"
             StreamTransport.Hls -> "application/x-mpegurl"
-            StreamTransport.File -> fileType(stream)
+            StreamTransport.File -> return files.publishRemote(stream.url, fileType(stream)) to fileType(stream)
         }
         return stream.url to type
     }
