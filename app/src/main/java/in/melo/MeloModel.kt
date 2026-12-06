@@ -2822,7 +2822,7 @@ class MeloModel(private val app: Application) : AndroidViewModel(app) {
         `in`.melo.playback.AutoBridge.shuffle = null
         `in`.melo.playback.AutoBridge.startRadio = null
         spotifyPlaylists.close()
-        if (uiHolder.isInitialized()) ui.cast.release()
+        if (uiHolder.isInitialized()) ui.cast.detach(this)
         player.close()
     }
     /** [service] names where a plain network failure happened, so a YouTube Music page never blames Spotify. */

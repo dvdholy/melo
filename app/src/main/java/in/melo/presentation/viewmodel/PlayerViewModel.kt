@@ -105,7 +105,7 @@ class PlayerViewModel(val model: MeloModel, private val scope: CoroutineScope) {
     fun entity(uri: String): Music? = entities[spotifyLongId(uri)]
     val likedSongs by lazy { Music(MeloModel.LIKED_SONGS, context.getString(R.string.liked_title), context.getString(R.string.liked_subtitle), MusicKind.Playlist) }
 
-    val cast = CastController(model) { sendToast(it) }
+    val cast = CastController.forModel(model) { sendToast(it) }
     val castRoutes get() = cast.castRoutes
     val selectedRoute get() = cast.selectedRoute
     val isRefreshingRoutes get() = cast.isRefreshingRoutes
@@ -144,14 +144,14 @@ class PlayerViewModel(val model: MeloModel, private val scope: CoroutineScope) {
 
     val stablePlayerState: StateFlow<StablePlayerState> =
         combine(model.player.state, model.favorites, mutableLyrics, cast.remotePlayback) { state, saved, lyrics, remote ->
-            val remoteTrack = remote?.mediaId?.let { id -> state.queue.firstOrNull { it.id == id } }
+            val remoteTrack = remote?.mediaId?.let { id -> state.queue.firstOrNull { it.id == id } ?: remote.track }
             val track = remoteTrack ?: state.track
             val current = lyrics.takeIf { it.songId == track?.id }
             StablePlayerState(
                 lyrics = current?.lyrics,
                 isLoadingLyrics = current?.loading == true,
                 currentSong = track?.let { it.toSong(it.id in saved) },
-                currentMediaItemIndex = if (remoteTrack != null) state.queue.indexOfFirst { it.id == remoteTrack.id } else state.index,
+                currentMediaItemIndex = remoteTrack?.let { t -> state.queue.indexOfFirst { it.id == t.id }.takeIf { it >= 0 } } ?: state.index,
                 isPlaying = remote?.isPlaying ?: state.playing,
                 playWhenReady = state.playWhenReady,
                 totalDuration = remote?.durationMs ?: state.durationMs.toLong(),

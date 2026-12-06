@@ -44,7 +44,8 @@ import `in`.melo.playback.YouTubeUris
 import `in`.melo.playback.addonTargetOf
 import `in`.melo.playback.playableItem
 import android.util.Log
-import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -58,7 +59,14 @@ import java.net.NetworkInterface
 import org.json.JSONObject
 
 /** What the Cast device reports while it plays the queue; [mediaId] is the queue track it is on. */
-data class RemotePlayback(val isPlaying: Boolean, val positionMs: Long, val durationMs: Long, val mediaId: String?)
+data class RemotePlayback(
+    val isPlaying: Boolean,
+    val positionMs: Long,
+    val durationMs: Long,
+    val mediaId: String?,
+    /** The track itself, for a screen whose queue is not restored yet. */
+    val track: Music? = null,
+)
 
 /**
  * Output devices for the cast panel. Bluetooth and system routes carry every track.
@@ -71,12 +79,17 @@ data class RemotePlayback(val isPlaying: Boolean, val positionMs: Long, val dura
  * The phone moving to another track loads it on the receiver; the receiver finishing a track moves
  * the phone to the next one. The receiver holds the playing track and a couple after it, so it moves
  * on with no gap.
+ *
+ * One controller serves the whole process ([forModel]): a cast session outlives Melo's screen,
+ * which Android recreates freely (unlocking the phone, opening it from the notification). A new
+ * screen attaches to the running controller instead of starting over; while no screen is attached,
+ * the controller keeps queueing from the last queue it saw.
  */
-class CastController(
-    private val model: MeloModel,
-    private val toast: (String) -> Unit,
+class CastController private constructor(
+    private var model: MeloModel,
+    private var toast: (String) -> Unit,
 ) {
-    private val context: Context get() = model.getApplication()
+    private val context: Context = model.getApplication<android.app.Application>().applicationContext
     private val router: MediaRouter by lazy {
         MediaRouter.getInstance(context).also {
             it.routerParams = MediaRouterParams.Builder().setMediaTransferReceiverEnabled(true).build()
@@ -191,7 +204,12 @@ class CastController(
     }
 
     private val client: RemoteMediaClient? get() = session?.remoteMediaClient
-    private val scope get() = model.viewModelScope
+    /** The process's, not a screen's: the session goes on while Melo's screen is recreated. */
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    /** The last queue a screen showed, for queueing while none is attached. */
+    private var lastQueue: List<Music> = emptyList()
+    /** Every track sent to the receiver, by media id, for its title on a screen not caught up yet. */
+    private val known = HashMap<String, Music>()
     private var follow: Job? = null
     /** The track the receiver was last asked to play, or moved to by itself. */
     private var targetId: String? = null
@@ -208,29 +226,47 @@ class CastController(
     private val sent = mutableListOf<String>()
 
     /**
-     * Raised when this controller picks up a session that was already running (Melo's screen was
-     * recreated): the receiver's track is kept until the phone's queue, restored a moment later,
-     * holds it.
+     * Raised while a screen's queue does not hold the receiver's track yet: a screen just attached,
+     * or a session picked up after Melo restarted. The receiver's track is kept until the queue,
+     * restored a moment later, holds it; [reloadOnAdopt] says whether it must then be sent again
+     * (after a restart the addresses an earlier server gave it are gone).
      */
     private var adopting = false
+    private var reloadOnAdopt = false
 
     init {
-        // A cast session outlives Melo's screen; a new one picks it up where it is.
+        // Melo restarted while a session ran: pick it up where it is.
         ensureCastContext()?.sessionManager?.currentCastSession?.takeIf { it.isConnected }?.let(::begin)
     }
 
-    /** Lets go of the session without ending it, for a controller about to be replaced. */
-    fun release() {
+    /** A new screen takes over: its player is followed from now on. */
+    private fun attach(model: MeloModel, toast: (String) -> Unit) {
+        this.model = model
+        this.toast = toast
+        if (!mutableRemoteActive.value) return
+        follow?.cancel()
+        if (targetId != null) { adopting = true; reloadOnAdopt = false }
+        follow = scope.launch { model.player.state.collect { onLocal(it) } }
+    }
+
+    /** [model]'s screen is gone. The session, the server and the receiver's queue carry on. */
+    fun detach(model: MeloModel) {
+        if (this.model !== model) return
         follow?.cancel(); follow = null
-        session?.remoteMediaClient?.run {
-            removeProgressListener(progress)
-            unregisterCallback(mediaCallback)
-        }
-        castContext?.sessionManager?.removeSessionManagerListener(sessions, CastSession::class.java)
-        runCatching { router.removeCallback(routerCallback) }
-        generation++
-        server?.close(); server = null
-        session = null
+        toast = {}
+    }
+
+    private val attached: Boolean get() = follow != null && !adopting
+
+    /** The phone's queue, or the last one seen while no screen can say. */
+    private fun phoneQueue(): List<Music> =
+        if (attached) model.player.state.value.queue.also { lastQueue = it } else lastQueue
+
+    /** Moves the phone's player to [id], when a screen is there to move. */
+    private fun followOnPhone(id: String) {
+        if (!attached) return
+        val index = model.player.state.value.queue.indexOfFirst { it.id == id }
+        if (index >= 0) model.player.moveTo(index)
     }
 
     private fun begin(castSession: CastSession) {
@@ -262,6 +298,7 @@ class CastController(
             playingId != null && remote.mediaStatus?.playerState != MediaStatus.PLAYER_STATE_IDLE -> {
                 targetId = playingId
                 adopting = true
+                reloadOnAdopt = true
             }
             else -> state.track?.let { load(it, state.positionMs.toLong()) }
         }
@@ -283,6 +320,7 @@ class CastController(
         loading = false
         targetId = null
         adopting = false
+        reloadOnAdopt = false
         sent.clear()
         if (mutableRemoteActive.value) {
             mutableRemoteActive.value = false
@@ -291,8 +329,10 @@ class CastController(
             if (last != null) {
                 val queue = model.player.state.value.queue
                 val index = queue.indexOfFirst { it.id == last.mediaId }
-                if (index >= 0) model.player.moveTo(index)
-                model.player.seek(last.positionMs.toInt())
+                if (index >= 0) {
+                    model.player.moveTo(index)
+                    model.player.seek(last.positionMs.toInt())
+                }
             }
         }
     }
@@ -308,15 +348,18 @@ class CastController(
             when {
                 index >= 0 -> {
                     adopting = false
+                    lastQueue = state.queue
                     model.player.moveTo(index)
-                    load(state.queue[index], client?.approximateStreamPosition ?: 0L)
+                    if (reloadOnAdopt) load(state.queue[index], client?.approximateStreamPosition ?: 0L) else topUp()
+                    reloadOnAdopt = false
+                    return
                 }
                 // Something else was asked for on the phone: that wins.
-                started -> adopting = false
+                started -> { adopting = false; reloadOnAdopt = false }
                 else -> return
             }
-            if (!adopting && index >= 0) return
         }
+        lastQueue = state.queue
         val track = state.track ?: return
         when {
             track.id != targetId -> load(track, 0L)
@@ -342,6 +385,7 @@ class CastController(
             }
             sent.clear()
             sent.add(track.id)
+            known[track.id] = track
             remote.queueLoad(arrayOf(item), 0, MediaStatus.REPEAT_MODE_REPEAT_OFF, positionMs, null)
                 .setResultCallback { if (asked == generation) topUp() }
         }
@@ -365,6 +409,7 @@ class CastController(
             toppingUp = false
             if (asked != generation || built.isEmpty() || client !== remote) return@launch
             sent.addAll(built.map { it.first })
+            next.forEach { known[it.id] = it }
             remote.queueInsertItems(built.map { it.second }.toTypedArray(), MediaQueueItem.INVALID_ITEM_ID, null)
                 .setResultCallback { result ->
                     if (!result.status.isSuccess && asked == generation) {
@@ -377,7 +422,7 @@ class CastController(
 
     /** Up to [count] tracks of the phone's queue after [id], skipping any already sent. */
     private fun tracksAfter(id: String, count: Int): List<Music> {
-        val queue = model.player.state.value.queue
+        val queue = phoneQueue()
         val from = queue.indexOfFirst { it.id == id }
         if (from < 0) return emptyList()
         return queue.drop(from + 1).filter { it.id !in sent }.take(count)
@@ -391,7 +436,7 @@ class CastController(
         // The receiver could not play an add-on copy (a sample rate it cannot decode, say): YouTube Music then.
         if (status.playerState == MediaStatus.PLAYER_STATE_IDLE && status.idleReason == MediaStatus.IDLE_REASON_ERROR) {
             val failed = status.mediaInfo?.customData?.optString(KEY_MEDIA_ID)?.ifEmpty { null } ?: targetId
-            val track = model.player.state.value.queue.firstOrNull { it.id == failed }
+            val track = known[failed] ?: phoneQueue().firstOrNull { it.id == failed }
             if (track != null && youTubeOnly.add(track.id)) {
                 Log.w(TAG, "receiver could not play ${track.id}; sending YouTube Music's copy")
                 load(track, 0L)
@@ -404,9 +449,8 @@ class CastController(
             val finished = playingId ?: targetId ?: return
             if (sent.lastOrNull() == finished) {
                 tracksAfter(finished, 1).firstOrNull()?.let { next ->
-                    val index = model.player.state.value.queue.indexOfFirst { it.id == next.id }
                     load(next, 0L)
-                    if (index >= 0) model.player.moveTo(index)
+                    followOnPhone(next.id)
                 }
             }
             return
@@ -414,9 +458,7 @@ class CastController(
         if (loading || playingId == null || playingId == targetId) return
         // The receiver moved on by itself: the phone follows, quietly.
         targetId = playingId
-        val queue = model.player.state.value.queue
-        val index = queue.indexOfFirst { it.id == playingId }
-        if (index >= 0) model.player.moveTo(index)
+        followOnPhone(playingId)
         topUp()
     }
 
@@ -511,7 +553,8 @@ class CastController(
     private fun publishRemote() {
         val remote = client ?: return
         remote.mediaStatus ?: return
-        mutableRemote.value = RemotePlayback(remote.isPlaying, remote.approximateStreamPosition, remote.streamDuration, remoteMediaId() ?: targetId)
+        val id = remoteMediaId() ?: targetId
+        mutableRemote.value = RemotePlayback(remote.isPlaying, remote.approximateStreamPosition, remote.streamDuration, id, id?.let(known::get))
     }
 
     fun togglePlayback() { client?.togglePlayback() }
@@ -531,13 +574,19 @@ class CastController(
         ?.flatMap { it.inetAddresses.toList() }
         ?.firstOrNull { it is Inet4Address }
 
-    private companion object {
-        const val TAG = "MeloCast"
-        const val KEY_MEDIA_ID = "meloMediaId"
+    companion object {
+        private var shared: CastController? = null
+
+        /** The process's controller, now following [model]'s player. Main thread only. */
+        fun forModel(model: MeloModel, toast: (String) -> Unit): CastController =
+            shared?.also { it.attach(model, toast) } ?: CastController(model, toast).also { shared = it }
+
+        private const val TAG = "MeloCast"
+        private const val KEY_MEDIA_ID = "meloMediaId"
         /** Tracks the receiver keeps queued after the one it plays. */
-        const val AHEAD = 2
+        private const val AHEAD = 2
         /** Past this, an add-on is treated as not holding the track, as on the phone. */
-        const val RESOLVE_BUDGET_MS = 20_000L
-        const val RESTART_THRESHOLD_MS = 3_000L
+        private const val RESOLVE_BUDGET_MS = 20_000L
+        private const val RESTART_THRESHOLD_MS = 3_000L
     }
 }
