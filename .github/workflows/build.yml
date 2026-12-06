@@ -40,8 +40,15 @@ jobs:
         run: bash scripts/check-ui-tokens.sh
 
       # Compiles the app, runs the JVM tests and lint.
+      # Fork only: release builds (optimised, not debuggable) signed with the fork's own test key,
+      # so each build installs over the previous one. Not the official Melo signing key.
+      - name: Use the fork's test signing key
+        run: |
+          mkdir -p .signing
+          printf 'storeFile=ci/test-signing.jks\nstorePassword=melo-test-build\nkeyAlias=melo\nkeyPassword=melo-test-build\n' > .signing/melo-release.properties
+
       - name: Build, test and lint
-        run: ./gradlew --no-daemon :app:assemblePhoneDebug :app:testPhoneDebugUnitTest :app:lintPhoneDebug
+        run: ./gradlew --no-daemon :app:assemblePhoneRelease :app:testPhoneDebugUnitTest :app:lintPhoneDebug
 
       - name: Upload test and lint reports
         if: always()
@@ -57,6 +64,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: melo-debug
+          name: melo-release
           path: |
-            app/build/outputs/apk/phone/debug/app-phone-debug.apk
+            app/build/outputs/apk/phone/release/*.apk
