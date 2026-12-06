@@ -84,8 +84,38 @@ internal class LocalCastServer(context: Context, private val allowedPeer: InetAd
         data class Remote(val url: String, val type: String) : Entry
     }
 
-    /** What a YouTube entry turned out to be the first time it was opened. */
-    private data class Info(val length: Long, val type: String)
+    /**
+     * A YouTube Music track read once, front to back, into a file on the phone. Every request the
+     * receiver makes is answered from these bytes: opening the track again for each range could
+     * resolve a different copy of it, and bytes of two files spliced together stopped the receiver
+     * with a decode error.
+     */
+    private class Download(val file: java.io.File) {
+        private val lock = Object()
+        @Volatile var written = 0L; private set
+        /** The file's length, once the CDN stated it or the read reached the end. */
+        @Volatile var total = -1L
+        @Volatile var done = false; private set
+        @Volatile var failed = false; private set
+
+        fun grew(bytes: Long) = synchronized(lock) { written += bytes; lock.notifyAll() }
+        fun finish(ok: Boolean) = synchronized(lock) {
+            if (ok) total = written else failed = true
+            done = true
+            lock.notifyAll()
+        }
+        /** Waits until byte [position] is in the file (true) or will never be (false). */
+        fun awaitByte(position: Long): Boolean = synchronized(lock) {
+            while (written <= position && !done) lock.wait(500)
+            written > position
+        }
+        /** Waits until the file's length is known. */
+        fun awaitTotal(): Long = synchronized(lock) {
+            while (total < 0 && !done) lock.wait(500)
+            total
+        }
+    }
+    private data class Info(val download: Download, val type: String)
 
     private val app = context.applicationContext
     private val files = ConcurrentHashMap<String, Entry>()
@@ -97,6 +127,8 @@ internal class LocalCastServer(context: Context, private val allowedPeer: InetAd
     private var wifiLock: WifiManager.WifiLock? = null
 
     init {
+        // Tracks read for an earlier session that ended without closing (the app was killed).
+        java.io.File(app.cacheDir, "cast").listFiles()?.forEach { runCatching { it.delete() } }
         thread(name = "cast-file-server", isDaemon = true) {
             while (!server.isClosed) {
                 val socket = try { server.accept() } catch (_: IOException) { break }
@@ -109,17 +141,49 @@ internal class LocalCastServer(context: Context, private val allowedPeer: InetAd
     fun publish(uri: Uri): String = add(Entry.File(uri))
 
     /**
-     * A YouTube Music track, proxied through the phone. Opens it once to learn its length and type,
-     * so call off the main thread. Returns the address and the content type for the receiver.
+     * A YouTube Music track, proxied through the phone. Starts reading it into a file and waits for
+     * its first bytes, to tell its type, so call off the main thread. Returns the address and the
+     * content type for the receiver.
      */
     fun publishYouTube(uri: Uri, cacheKey: String?): Pair<String, String> {
         keepAwake()
         val entry = Entry.YouTube(uri, cacheKey)
         val token = token()
-        val info = probe(entry)
+        val dir = java.io.File(app.cacheDir, "cast").apply { mkdirs() }
+        val download = Download(java.io.File(dir, token))
+        thread(name = "cast-youtube-read", isDaemon = true) { fill(entry, download) }
+        if (!download.awaitByte(11) && download.written == 0L) throw IOException("YouTube Music gave no audio for $uri")
+        val head = ByteArray(12)
+        val filled = java.io.RandomAccessFile(download.file, "r").use { it.read(head) }.coerceAtLeast(0)
+        val info = Info(download, sniff(head, filled))
         files[token] = entry
         infos[token] = info
         return address(token) to info.type
+    }
+
+    /** Reads the whole track into [download]'s file, once. */
+    private fun fill(entry: Entry.YouTube, download: Download) {
+        val source: DataSource = youtube.createDataSource()
+        var ok = false
+        try {
+            val length = source.open(spec(entry, 0))
+            if (length != C.LENGTH_UNSET.toLong()) download.total = length
+            java.io.FileOutputStream(download.file).use { out ->
+                val buffer = ByteArray(64 * 1024)
+                while (!server.isClosed) {
+                    val read = source.read(buffer, 0, buffer.size)
+                    if (read == C.RESULT_END_OF_INPUT) { ok = true; break }
+                    out.write(buffer, 0, read)
+                    out.flush()
+                    download.grew(read.toLong())
+                }
+            }
+        } catch (e: IOException) {
+            android.util.Log.w("MeloCast", "reading YouTube Music for the receiver failed: ${e.message}")
+        } finally {
+            runCatching { source.close() }
+            download.finish(ok)
+        }
     }
 
     /**
@@ -185,33 +249,32 @@ internal class LocalCastServer(context: Context, private val allowedPeer: InetAd
     }
 
     private fun serveYouTube(output: OutputStream, token: String, entry: Entry.YouTube, rangeStart: Long, head: Boolean) {
-        val info = infos[token] ?: runCatching { probe(entry) }.getOrNull()?.also { infos[token] = it }
+        val info = infos[token]
         if (info == null) { respond(output, "502 Bad Gateway", "Content-Length: 0\r\n"); return }
-        if (info.length > 0 && rangeStart >= info.length) { respond(output, "416 Range Not Satisfiable", "Content-Length: 0\r\n"); return }
-        // A length the CDN did not state leaves nothing to answer a range with: the whole file, from its start.
-        val start = if (info.length > 0) rangeStart else 0L
-        if (head) { respond(output, status(start), headers(info.type, info.length, start)); return }
-        val source = youtube.createDataSource()
+        val download = info.download
+        // A range needs the whole length to answer with; a read from the start can go before it is known.
+        val total = if (rangeStart > 0 || download.total > 0) download.awaitTotal() else -1L
+        if (download.failed && download.written <= rangeStart) { respond(output, "502 Bad Gateway", "Content-Length: 0\r\n"); return }
+        if (total > 0 && rangeStart >= total) { respond(output, "416 Range Not Satisfiable", "Content-Length: 0\r\n"); return }
+        val start = if (total > 0) rangeStart else 0L
+        respond(output, status(start), headers(info.type, total, start))
+        if (head) return
         try {
-            source.open(spec(entry, start))
-        } catch (e: IOException) {
-            runCatching { source.close() }
-            respond(output, "502 Bad Gateway", "Content-Length: 0\r\n")
-            return
-        }
-        try {
-            respond(output, status(start), headers(info.type, info.length, start))
-            val buffer = ByteArray(64 * 1024)
-            while (true) {
-                val read = source.read(buffer, 0, buffer.size)
-                if (read == C.RESULT_END_OF_INPUT) break
-                output.write(buffer, 0, read)
+            java.io.RandomAccessFile(download.file, "r").use { file ->
+                var position = start
+                val buffer = ByteArray(64 * 1024)
+                while (download.awaitByte(position)) {
+                    file.seek(position)
+                    val available = (download.written - position).coerceAtMost(buffer.size.toLong()).toInt()
+                    val read = file.read(buffer, 0, available)
+                    if (read <= 0) break
+                    output.write(buffer, 0, read)
+                    position += read
+                }
+                output.flush()
             }
-            output.flush()
         } catch (_: IOException) {
             // The receiver seeked or left.
-        } finally {
-            runCatching { source.close() }
         }
     }
 
@@ -257,24 +320,6 @@ internal class LocalCastServer(context: Context, private val allowedPeer: InetAd
         }
     }
 
-    /** Opens the track from its start to read its length and what kind of file it is. */
-    private fun probe(entry: Entry.YouTube): Info {
-        val source: DataSource = youtube.createDataSource()
-        try {
-            val length = source.open(spec(entry, 0))
-            val head = ByteArray(12)
-            var filled = 0
-            while (filled < head.size) {
-                val read = source.read(head, filled, head.size - filled)
-                if (read == C.RESULT_END_OF_INPUT) break
-                filled += read
-            }
-            return Info(if (length == C.LENGTH_UNSET.toLong()) -1L else length, sniff(head, filled))
-        } finally {
-            runCatching { source.close() }
-        }
-    }
-
     private fun spec(entry: Entry.YouTube, position: Long): DataSpec = DataSpec.Builder()
         .setUri(entry.uri).setPosition(position)
         .apply { entry.cacheKey?.let(::setKey) }
@@ -312,8 +357,10 @@ internal class LocalCastServer(context: Context, private val allowedPeer: InetAd
 
     @Synchronized override fun close() {
         files.clear()
-        infos.clear()
         server.close()
+        // The read threads stop at the closed server; their files go with the session.
+        infos.values.forEach { runCatching { it.download.file.delete() } }
+        infos.clear()
         runCatching { wakeLock?.takeIf { it.isHeld }?.release() }
         runCatching { wifiLock?.takeIf { it.isHeld }?.release() }
         wakeLock = null
