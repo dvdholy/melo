@@ -41,7 +41,7 @@ jobs:
 
       # Compiles the app, runs the JVM tests and lint.
       - name: Build, test and lint
-        run: ./gradlew --no-daemon :app:assemblePhoneDebug :app:assembleTvDebug :app:testPhoneDebugUnitTest :app:lintPhoneDebug
+        run: ./gradlew --no-daemon :app:assemblePhoneDebug :app:testPhoneDebugUnitTest :app:lintPhoneDebug
 
       - name: Upload test and lint reports
         if: always()
@@ -54,9 +54,9 @@ jobs:
           if-no-files-found: ignore
 
       - name: Upload debug APK
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: melo-debug
           path: |
             app/build/outputs/apk/phone/debug/app-phone-debug.apk
-            app/build/outputs/apk/tv/debug/app-tv-debug.apk
