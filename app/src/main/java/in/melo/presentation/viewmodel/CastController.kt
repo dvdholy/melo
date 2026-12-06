@@ -224,6 +224,9 @@ class CastController private constructor(
      * the receiver's status are not always filled in, which left nothing queued after the first track.
      */
     private val sent = mutableListOf<String>()
+    /** Where the last load asked the receiver to start, for a retry of the same track. */
+    private var loadPositionMs = 0L
+    private var lastLogged = ""
 
     /**
      * Raised while a screen's queue does not hold the receiver's track yet: a screen just attached,
@@ -374,7 +377,9 @@ class CastController private constructor(
         val remote = client ?: return
         val asked = ++generation
         targetId = track.id
+        loadPositionMs = positionMs
         loading = true
+        Log.i(TAG, "load ${track.id} at ${positionMs}ms")
         scope.launch {
             val item = queueItem(track, autoplay = true)
             if (asked != generation) return@launch
@@ -433,13 +438,20 @@ class CastController private constructor(
         val remote = client ?: return
         val status = remote.mediaStatus ?: return
         val playingId = remoteMediaId()
+        val line = "state=${status.playerState} idle=${status.idleReason} item=$playingId target=$targetId sent=$sent"
+        if (line != lastLogged) {
+            lastLogged = line
+            Log.i(TAG, "$line at ${remote.approximateStreamPosition}ms of ${remote.streamDuration}ms")
+        }
         // The receiver could not play an add-on copy (a sample rate it cannot decode, say): YouTube Music then.
         if (status.playerState == MediaStatus.PLAYER_STATE_IDLE && status.idleReason == MediaStatus.IDLE_REASON_ERROR) {
             val failed = status.mediaInfo?.customData?.optString(KEY_MEDIA_ID)?.ifEmpty { null } ?: targetId
             val track = known[failed] ?: phoneQueue().firstOrNull { it.id == failed }
             if (track != null && youTubeOnly.add(track.id)) {
-                Log.w(TAG, "receiver could not play ${track.id}; sending YouTube Music's copy")
-                load(track, 0L)
+                // It failed as it started: retry where it was asked to start, not from the top.
+                val at = if (track.id == targetId) loadPositionMs else 0L
+                Log.w(TAG, "receiver could not play ${track.id}; sending YouTube Music's copy at ${at}ms")
+                load(track, at)
             }
             return
         }
@@ -500,14 +512,17 @@ class CastController private constructor(
         val uri = item.localConfiguration?.uri ?: return null
         AddonUris.parse(uri)?.let { (addonId, trackId) ->
             return AddonResolver.streamRow(addonId, trackId)?.stream?.let(::direct)
+                ?.also { Log.i(TAG, "${track.id}: add-on row $addonId (${it.second})") }
         }
         if (YouTubeUris.isYouTube(uri)) {
             if (track.id !in youTubeOnly && NetworkMonitor.online.value && AddonResolver.directStreamActive()) {
                 AddonResolver.directStream(item.mediaId, addonTargetOf(item), lossyFallback = true)
-                    ?.stream?.let(::direct)?.let { return it }
+                    ?.let { found -> direct(found.stream)?.also { Log.i(TAG, "${track.id}: ${found.addonName} ${found.format.summary} (${it.second})") } }
+                    ?.let { return it }
             }
             // YouTube Music's copy is read by the phone, which knows how to ask the CDN for it.
             return files.publishYouTube(YouTubeUris.withCeiling(uri, null), null)
+                .also { Log.i(TAG, "${track.id}: YouTube Music via the phone (${it.second})") }
         }
         // A podcast episode or an audiobook chapter: a plain address the receiver can open.
         return uri.toString().takeIf { uri.scheme == "http" || uri.scheme == "https" }?.let { it to "audio/mpeg" }
