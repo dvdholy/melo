@@ -161,27 +161,50 @@ internal class LocalCastServer(context: Context, private val allowedPeer: InetAd
         return address(token) to info.type
     }
 
-    /** Reads the whole track into [download]'s file, once. */
+    /**
+     * Reads the whole track into [download]'s file, once. The CDN refuses an address now and then in
+     * the middle of a read (403); the phone's own player then opens the track again where it stopped,
+     * and so does this, a few times, as long as the copy it gets is the same length.
+     */
     private fun fill(entry: Entry.YouTube, download: Download) {
-        val source: DataSource = youtube.createDataSource()
         var ok = false
+        var failures = 0
         try {
-            val length = source.open(spec(entry, 0))
-            if (length != C.LENGTH_UNSET.toLong()) download.total = length
             java.io.FileOutputStream(download.file).use { out ->
                 val buffer = ByteArray(64 * 1024)
-                while (!server.isClosed) {
-                    val read = source.read(buffer, 0, buffer.size)
-                    if (read == C.RESULT_END_OF_INPUT) { ok = true; break }
-                    out.write(buffer, 0, read)
-                    out.flush()
-                    download.grew(read.toLong())
+                while (!ok && !server.isClosed && failures <= MAX_READ_RETRIES) {
+                    val source: DataSource = youtube.createDataSource()
+                    try {
+                        val from = download.written
+                        val length = source.open(spec(entry, from))
+                        if (length != C.LENGTH_UNSET.toLong()) {
+                            val total = from + length
+                            if (download.total > 0 && download.total != total) {
+                                android.util.Log.w("MeloCast", "YouTube Music gave another copy on retry ($total, not ${download.total} bytes)")
+                                break
+                            }
+                            download.total = total
+                        }
+                        while (!server.isClosed) {
+                            val read = source.read(buffer, 0, buffer.size)
+                            if (read == C.RESULT_END_OF_INPUT) { ok = true; break }
+                            out.write(buffer, 0, read)
+                            out.flush()
+                            download.grew(read.toLong())
+                        }
+                    } catch (e: IOException) {
+                        failures++
+                        android.util.Log.w("MeloCast", "reading YouTube Music for the receiver failed at ${download.written} bytes " +
+                            "(attempt $failures): ${e.message}")
+                        if (failures <= MAX_READ_RETRIES) Thread.sleep(300L * failures)
+                    } finally {
+                        runCatching { source.close() }
+                    }
                 }
             }
         } catch (e: IOException) {
             android.util.Log.w("MeloCast", "reading YouTube Music for the receiver failed: ${e.message}")
         } finally {
-            runCatching { source.close() }
             download.finish(ok)
         }
     }
@@ -368,6 +391,9 @@ internal class LocalCastServer(context: Context, private val allowedPeer: InetAd
     }
 
     private companion object {
+        /** Times a YouTube Music read is opened again after the CDN cut it off. */
+        const val MAX_READ_RETRIES = 4
+
         /** What the first bytes of a stream say it is; the receiver picks its decoder from this. */
         fun sniff(head: ByteArray, length: Int): String {
             fun at(i: Int) = if (i < length) head[i].toInt() and 0xFF else -1
