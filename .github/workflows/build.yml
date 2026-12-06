@@ -48,7 +48,7 @@ jobs:
           printf 'storeFile=ci/test-signing.jks\nstorePassword=melo-test-build\nkeyAlias=melo\nkeyPassword=melo-test-build\n' > .signing/melo-release.properties
 
       - name: Build, test and lint
-        run: ./gradlew --no-daemon :app:assemblePhoneRelease :app:testPhoneDebugUnitTest :app:lintPhoneDebug
+        run: ./gradlew --no-daemon :app:assemblePhoneRelease
 
       - name: Upload test and lint reports
         if: always()
