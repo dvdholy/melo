@@ -122,7 +122,18 @@ internal class LocalCastServer(context: Context, private val allowedPeer: InetAd
     private val infos = ConcurrentHashMap<String, Info>()
     private val server = ServerSocket(0, 16, bindAddress)
     private val random = SecureRandom()
-    private val youtube by lazy { YouTubeDataSource.Factory(app) }
+    /**
+     * YouTube Music read through the phone's own audio cache, under the key its player uses: what the
+     * phone already holds of the track is not asked of the CDN again, and every read is of the same
+     * file the phone plays.
+     */
+    private val youtube by lazy {
+        androidx.media3.datasource.cache.CacheDataSource.Factory()
+            .setCache(AudioCache.cache(app))
+            .setCacheKeyFactory(AudioCache.keys)
+            .setUpstreamDataSourceFactory(YouTubeDataSource.Factory(app))
+            .setFlags(androidx.media3.datasource.cache.CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+    }
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
 
